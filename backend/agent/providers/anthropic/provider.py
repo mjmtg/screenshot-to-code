@@ -1,11 +1,22 @@
 # pyright: reportUnknownVariableType=false
+# pyright: reportAttributeAccessIssue=false
 import copy
 import json
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, cast
 
-from anthropic import AsyncAnthropic
+from anthropic import (
+    APIConnectionError as AnthropicAPIConnectionError,
+    APIStatusError as AnthropicAPIStatusError,
+    APITimeoutError as AnthropicAPITimeoutError,
+    AsyncAnthropic,
+    AuthenticationError as AnthropicAuthenticationError,
+    BadRequestError as AnthropicBadRequestError,
+    NotFoundError as AnthropicNotFoundError,
+    PermissionDeniedError as AnthropicPermissionDeniedError,
+    RateLimitError as AnthropicRateLimitError,
+)
 from openai.types.chat import ChatCompletionMessageParam
 
 from agent.providers.base import (
@@ -16,6 +27,15 @@ from agent.providers.base import (
     StreamEvent,
 )
 from agent.providers.anthropic.image import process_image
+from agent.providers.errors import (
+    ProviderAuthError,
+    ProviderContextLengthError,
+    ProviderError,
+    ProviderModelNotFoundError,
+    ProviderRateLimitError,
+    ProviderStreamError,
+    ProviderTimeoutError,
+)
 from agent.providers.pricing import MODEL_PRICING
 from agent.providers.token_usage import TokenUsage
 from agent.tools import CanonicalToolDefinition, ToolCall, parse_json_arguments
@@ -238,10 +258,69 @@ class AnthropicProviderSession(ProviderSession):
             stream_kwargs["temperature"] = 0.0
 
         state = AnthropicParseState()
-        async with self._client.messages.stream(**stream_kwargs) as stream:
-            async for event in stream:
-                await _parse_stream_event(event, state, on_event)
-            final_message = await stream.get_final_message()
+        provider_name = "anthropic"
+        model_name_for_err = self._model.value
+        try:
+            async with self._client.messages.stream(**stream_kwargs) as stream:
+                async for event in stream:
+                    await _parse_stream_event(event, state, on_event)
+                final_message = await stream.get_final_message()
+        except (AnthropicAuthenticationError, AnthropicPermissionDeniedError) as e:
+            raise ProviderAuthError(
+                "Invalid Anthropic API key. Check your key and try again.",
+                provider=provider_name,
+                model=model_name_for_err,
+                http_status=e.status_code,
+                original_exception=e,
+            ) from e
+        except AnthropicNotFoundError as e:
+            raise ProviderModelNotFoundError(
+                f"Anthropic model not found: {model_name_for_err}.",
+                provider=provider_name,
+                model=model_name_for_err,
+                http_status=e.status_code,
+                original_exception=e,
+            ) from e
+        except AnthropicRateLimitError as e:
+            raise ProviderRateLimitError(
+                "Anthropic rate limit exceeded. Please try again later.",
+                provider=provider_name,
+                model=model_name_for_err,
+                http_status=e.status_code,
+                original_exception=e,
+            ) from e
+        except AnthropicBadRequestError as e:
+            msg = (getattr(e, "message", None) or str(e)).lower()
+            if "context" in msg or "token" in msg or "length" in msg:
+                raise ProviderContextLengthError(
+                    "Input exceeds the model's context length.",
+                    provider=provider_name,
+                    model=model_name_for_err,
+                    http_status=e.status_code,
+                    original_exception=e,
+                ) from e
+            raise ProviderError(
+                f"Anthropic bad request: {getattr(e, 'message', None) or str(e)}",
+                provider=provider_name,
+                model=model_name_for_err,
+                http_status=e.status_code,
+                original_exception=e,
+            ) from e
+        except (AnthropicAPITimeoutError, AnthropicAPIConnectionError) as e:
+            raise ProviderTimeoutError(
+                "Anthropic request timed out or connection failed.",
+                provider=provider_name,
+                model=model_name_for_err,
+                original_exception=e,
+            ) from e
+        except AnthropicAPIStatusError as e:
+            raise ProviderStreamError(
+                f"Anthropic API error (status {e.status_code}).",
+                provider=provider_name,
+                model=model_name_for_err,
+                http_status=e.status_code,
+                original_exception=e,
+            ) from e
 
         self._total_usage.accumulate(_extract_anthropic_usage(final_message))
 

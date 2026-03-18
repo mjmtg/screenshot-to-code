@@ -1,11 +1,21 @@
 # pyright: reportUnknownVariableType=false
+# pyright: reportAttributeAccessIssue=false
 import copy
 import json
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List
 
-from openai import AsyncOpenAI
+from openai import (
+    APIConnectionError as OpenAIAPIConnectionError,
+    APIStatusError as OpenAIAPIStatusError,
+    APITimeoutError as OpenAIAPITimeoutError,
+    AsyncOpenAI,
+    AuthenticationError as OpenAIAuthenticationError,
+    BadRequestError as OpenAIBadRequestError,
+    NotFoundError as OpenAINotFoundError,
+    RateLimitError as OpenAIRateLimitError,
+)
 from openai.types.chat import ChatCompletionMessageParam
 
 from agent.providers.base import (
@@ -14,6 +24,15 @@ from agent.providers.base import (
     ProviderSession,
     ProviderTurn,
     StreamEvent,
+)
+from agent.providers.errors import (
+    ProviderAuthError,
+    ProviderContextLengthError,
+    ProviderError,
+    ProviderModelNotFoundError,
+    ProviderRateLimitError,
+    ProviderStreamError,
+    ProviderTimeoutError,
 )
 from agent.providers.pricing import MODEL_PRICING
 from agent.providers.token_usage import TokenUsage
@@ -446,9 +465,68 @@ class OpenAIProviderSession(ProviderSession):
         )
 
         state = OpenAIResponsesParseState()
-        stream = await self._client.responses.create(**params)  # type: ignore
-        async for event in stream:  # type: ignore
-            await parse_event(event, state, on_event)
+        provider_name = "openai"
+        model_name_for_err = model_name
+        try:
+            stream = await self._client.responses.create(**params)  # type: ignore
+            async for event in stream:  # type: ignore
+                await parse_event(event, state, on_event)
+        except OpenAIAuthenticationError as e:
+            raise ProviderAuthError(
+                "Invalid OpenAI API key. Check your key and try again.",
+                provider=provider_name,
+                model=model_name_for_err,
+                http_status=e.status_code,
+                original_exception=e,
+            ) from e
+        except OpenAINotFoundError as e:
+            raise ProviderModelNotFoundError(
+                f"OpenAI model not found: {model_name_for_err}.",
+                provider=provider_name,
+                model=model_name_for_err,
+                http_status=e.status_code,
+                original_exception=e,
+            ) from e
+        except OpenAIRateLimitError as e:
+            raise ProviderRateLimitError(
+                "OpenAI rate limit exceeded. Please try again later.",
+                provider=provider_name,
+                model=model_name_for_err,
+                http_status=e.status_code,
+                original_exception=e,
+            ) from e
+        except OpenAIBadRequestError as e:
+            msg = (getattr(e, "message", None) or str(e)).lower()
+            if "context" in msg or "token" in msg or "length" in msg:
+                raise ProviderContextLengthError(
+                    "Input exceeds the model's context length.",
+                    provider=provider_name,
+                    model=model_name_for_err,
+                    http_status=e.status_code,
+                    original_exception=e,
+                ) from e
+            raise ProviderError(
+                f"OpenAI bad request: {getattr(e, 'message', None) or str(e)}",
+                provider=provider_name,
+                model=model_name_for_err,
+                http_status=e.status_code,
+                original_exception=e,
+            ) from e
+        except (OpenAIAPITimeoutError, OpenAIAPIConnectionError) as e:
+            raise ProviderTimeoutError(
+                "OpenAI request timed out or connection failed.",
+                provider=provider_name,
+                model=model_name_for_err,
+                original_exception=e,
+            ) from e
+        except OpenAIAPIStatusError as e:
+            raise ProviderStreamError(
+                f"OpenAI API error (status {e.status_code}).",
+                provider=provider_name,
+                model=model_name_for_err,
+                http_status=e.status_code,
+                original_exception=e,
+            ) from e
 
         if state.turn_usage is not None:
             self._turn_input_logger.record_turn_usage(state.turn_usage)

@@ -53,6 +53,7 @@ MessageType = Literal[
 from prompts.pipeline import build_prompt_messages
 from prompts.request_parsing import parse_prompt_content, parse_prompt_history
 from prompts.prompt_types import PromptHistoryMessage, Stack, UserTurnInput
+from agent.providers.errors import ProviderError
 from agent.runner import Agent
 from routes.model_choice_sets import (
     ALL_KEYS_MODELS_DEFAULT,
@@ -581,6 +582,19 @@ class AgenticGenerationStage:
                 None,
             )
             return completion
+        except ProviderError as e:
+            print(f"[VARIANT {index + 1}] Provider error [{e.error_category}]: {e}")
+            await self.send_message(
+                "variantError",
+                str(e),
+                index,
+                {
+                    "error_category": e.error_category,
+                    "is_retryable": e.is_retryable,
+                },
+                None,
+            )
+            return ""
         except openai.AuthenticationError as e:
             print(f"[VARIANT {index + 1}] OpenAI Authentication failed", e)
             error_message = (

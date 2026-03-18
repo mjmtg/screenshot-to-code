@@ -6,9 +6,19 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, cast
 
 from google import genai
+from google.genai import errors as genai_errors  # type: ignore[reportMissingImports]
 from google.genai import types
 from openai.types.chat import ChatCompletionMessageParam
 
+from agent.providers.errors import (
+    ProviderAuthError,
+    ProviderContextLengthError,
+    ProviderError,
+    ProviderModelNotFoundError,
+    ProviderRateLimitError,
+    ProviderStreamError,
+    ProviderTimeoutError,
+)
 from agent.providers.base import (
     EventSink,
     ExecutedToolCall,
@@ -257,6 +267,66 @@ async def _parse_chunk(
             await on_event(StreamEvent(type="assistant_delta", text=part.text))
 
 
+def _map_gemini_error(
+    e: genai_errors.APIError,
+    provider: str,
+    model: str,
+) -> ProviderError:
+    code = getattr(e, "code", None)
+    status = getattr(e, "status", "") or ""
+    message = getattr(e, "message", "") or str(e)
+
+    auth_statuses = {"PERMISSION_DENIED", "UNAUTHENTICATED"}
+    if status in auth_statuses or code in (401, 403):
+        return ProviderAuthError(
+            "Invalid Gemini API key or insufficient permissions.",
+            provider=provider,
+            model=model,
+            http_status=code,
+            original_exception=e,
+        )
+    if status == "NOT_FOUND" or code == 404:
+        return ProviderModelNotFoundError(
+            f"Gemini model not found: {model}.",
+            provider=provider,
+            model=model,
+            http_status=code,
+            original_exception=e,
+        )
+    if status == "RESOURCE_EXHAUSTED" or code == 429:
+        return ProviderRateLimitError(
+            "Gemini rate limit exceeded. Please try again later.",
+            provider=provider,
+            model=model,
+            http_status=code,
+            original_exception=e,
+        )
+    if status == "DEADLINE_EXCEEDED" or code in (408, 504):
+        return ProviderTimeoutError(
+            "Gemini request timed out.",
+            provider=provider,
+            model=model,
+            http_status=code,
+            original_exception=e,
+        )
+    if status == "INVALID_ARGUMENT" or code == 400:
+        if "context" in message.lower() or "token" in message.lower() or "length" in message.lower():
+            return ProviderContextLengthError(
+                "Input exceeds the model's context length.",
+                provider=provider,
+                model=model,
+                http_status=code,
+                original_exception=e,
+            )
+    return ProviderStreamError(
+        f"Gemini API error (code {code}).",
+        provider=provider,
+        model=model,
+        http_status=code,
+        original_exception=e,
+    )
+
+
 class GeminiProviderSession(ProviderSession):
     def __init__(
         self,
@@ -288,19 +358,27 @@ class GeminiProviderSession(ProviderSession):
             tools=self._tools,
         )
 
-        stream = await self._client.aio.models.generate_content_stream(
-            model=_get_gemini_api_model_name(self._model),
-            contents=cast(Any, self._contents),
-            config=config,
-        )
+        provider_name = "gemini"
+        model_name_for_err = _get_gemini_api_model_name(self._model)
+        try:
+            stream = await self._client.aio.models.generate_content_stream(
+                model=model_name_for_err,
+                contents=cast(Any, self._contents),
+                config=config,
+            )
+        except genai_errors.APIError as e:
+            raise _map_gemini_error(e, provider_name, model_name_for_err) from e
 
         state = GeminiParseState()
         turn_usage: TokenUsage | None = None
-        async for chunk in stream:
-            await _parse_chunk(chunk, state, on_event)
-            chunk_usage = _extract_usage(chunk)
-            if chunk_usage is not None:
-                turn_usage = chunk_usage
+        try:
+            async for chunk in stream:
+                await _parse_chunk(chunk, state, on_event)
+                chunk_usage = _extract_usage(chunk)
+                if chunk_usage is not None:
+                    turn_usage = chunk_usage
+        except genai_errors.APIError as e:
+            raise _map_gemini_error(e, provider_name, model_name_for_err) from e
 
         if turn_usage is not None:
             self._total_usage.accumulate(turn_usage)
