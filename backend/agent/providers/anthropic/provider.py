@@ -5,6 +5,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, cast
 
+import anthropic
 from anthropic import AsyncAnthropic
 from openai.types.chat import ChatCompletionMessageParam
 
@@ -14,6 +15,16 @@ from agent.providers.base import (
     ProviderSession,
     ProviderTurn,
     StreamEvent,
+)
+from agent.providers.errors import (
+    ProviderAuthError,
+    ProviderContextLengthError,
+    ProviderContentFilterError,
+    ProviderError,
+    ProviderModelNotFoundError,
+    ProviderRateLimitError,
+    ProviderStreamError,
+    ProviderTimeoutError,
 )
 from agent.providers.anthropic.image import process_image
 from agent.providers.pricing import MODEL_PRICING
@@ -210,8 +221,9 @@ class AnthropicProviderSession(ProviderSession):
         self._messages = claude_messages
 
     async def stream_turn(self, on_event: EventSink) -> ProviderTurn:
+        model_name = self._model.value
         stream_kwargs: Dict[str, Any] = {
-            "model": self._model.value,
+            "model": model_name,
             "max_tokens": 50000,
             "system": self._system_prompt,
             "messages": self._messages,
@@ -237,20 +249,145 @@ class AnthropicProviderSession(ProviderSession):
         else:
             stream_kwargs["temperature"] = 0.0
 
-        state = AnthropicParseState()
-        async with self._client.messages.stream(**stream_kwargs) as stream:
-            async for event in stream:
-                await _parse_stream_event(event, state, on_event)
-            final_message = await stream.get_final_message()
+        try:
+            state = AnthropicParseState()
+            async with self._client.messages.stream(**stream_kwargs) as stream:
+                async for event in stream:
+                    await _parse_stream_event(event, state, on_event)
+                final_message = await stream.get_final_message()
 
-        self._total_usage.accumulate(_extract_anthropic_usage(final_message))
+            self._total_usage.accumulate(_extract_anthropic_usage(final_message))
 
-        tool_calls = _extract_tool_calls(final_message)
-        return ProviderTurn(
-            assistant_text=state.assistant_text,
-            tool_calls=tool_calls,
-            assistant_turn=final_message,
-        )
+            tool_calls = _extract_tool_calls(final_message)
+            return ProviderTurn(
+                assistant_text=state.assistant_text,
+                tool_calls=tool_calls,
+                assistant_turn=final_message,
+            )
+
+        except ProviderError:
+            raise
+        except anthropic.AuthenticationError as e:  # type: ignore[attr-defined]
+            raise ProviderAuthError(
+                "Incorrect Anthropic key. Please make sure your Anthropic API key is correct.",
+                provider="anthropic",
+                model=model_name,
+                http_status=e.status_code,
+                original_exception=e,
+            ) from e
+        except anthropic.PermissionDeniedError as e:  # type: ignore[attr-defined]
+            raise ProviderAuthError(
+                "Anthropic API key does not have permission to access this resource.",
+                provider="anthropic",
+                model=model_name,
+                http_status=e.status_code,
+                original_exception=e,
+            ) from e
+        except anthropic.NotFoundError as e:  # type: ignore[attr-defined]
+            raise ProviderModelNotFoundError(
+                f"Anthropic model not found: {model_name}.",
+                provider="anthropic",
+                model=model_name,
+                http_status=e.status_code,
+                original_exception=e,
+            ) from e
+        except anthropic.RateLimitError as e:  # type: ignore[attr-defined]
+            raise ProviderRateLimitError(
+                "Anthropic rate limit exceeded. Please wait before retrying.",
+                provider="anthropic",
+                model=model_name,
+                http_status=e.status_code,
+                original_exception=e,
+                is_retryable=True,
+            ) from e
+        except anthropic.BadRequestError as e:  # type: ignore[attr-defined]
+            msg_lower = str(getattr(e, "message", "")).lower()
+            if "content filtering" in msg_lower or "output blocked" in msg_lower or "safety" in msg_lower:
+                raise ProviderContentFilterError(
+                    "The request was rejected by Anthropic's content filter.",
+                    provider="anthropic",
+                    model=model_name,
+                    http_status=e.status_code,
+                    original_exception=e,
+                ) from e
+            if "prompt is too long" in msg_lower or "context" in msg_lower or "tokens" in msg_lower:
+                raise ProviderContextLengthError(
+                    "The request exceeds the model's context length. Please reduce the input size.",
+                    provider="anthropic",
+                    model=model_name,
+                    http_status=e.status_code,
+                    original_exception=e,
+                ) from e
+            raise ProviderStreamError(
+                f"Anthropic bad request: {getattr(e, 'message', str(e))}",
+                provider="anthropic",
+                model=model_name,
+                http_status=e.status_code,
+                original_exception=e,
+            ) from e
+        except anthropic.APITimeoutError as e:  # type: ignore[attr-defined]
+            raise ProviderTimeoutError(
+                "The request to Anthropic timed out. Please try again.",
+                provider="anthropic",
+                model=model_name,
+                original_exception=e,
+                is_retryable=True,
+            ) from e
+        except anthropic.InternalServerError as e:  # type: ignore[attr-defined]
+            raise ProviderStreamError(
+                "Anthropic service error. Please try again.",
+                provider="anthropic",
+                model=model_name,
+                http_status=e.status_code,
+                original_exception=e,
+                is_retryable=True,
+            ) from e
+        except anthropic.APIConnectionError as e:  # type: ignore[attr-defined]
+            raise ProviderStreamError(
+                "Failed to connect to Anthropic. Please check your network connection.",
+                provider="anthropic",
+                model=model_name,
+                original_exception=e,
+                is_retryable=True,
+            ) from e
+        except anthropic.APIStatusError as e:  # type: ignore[attr-defined]
+            # Covers unexported status-specific classes: OverloadedError (529),
+            # ServiceUnavailableError (503), RequestTooLargeError (413),
+            # DeadlineExceededError (504), and any future additions.
+            status = e.status_code
+            if status in (529, 503):
+                raise ProviderRateLimitError(
+                    "Anthropic is temporarily overloaded. Please try again shortly.",
+                    provider="anthropic",
+                    model=model_name,
+                    http_status=status,
+                    original_exception=e,
+                    is_retryable=True,
+                ) from e
+            if status == 413:
+                raise ProviderContextLengthError(
+                    "The request is too large for the Anthropic API. Please reduce the input size.",
+                    provider="anthropic",
+                    model=model_name,
+                    http_status=status,
+                    original_exception=e,
+                ) from e
+            if status == 504:
+                raise ProviderTimeoutError(
+                    "The Anthropic request deadline was exceeded. Please try again.",
+                    provider="anthropic",
+                    model=model_name,
+                    http_status=status,
+                    original_exception=e,
+                    is_retryable=True,
+                ) from e
+            raise ProviderStreamError(
+                f"Anthropic API error (HTTP {status}): {getattr(e, 'message', str(e))}",
+                provider="anthropic",
+                model=model_name,
+                http_status=status,
+                original_exception=e,
+            ) from e
 
     def append_tool_results(
         self,

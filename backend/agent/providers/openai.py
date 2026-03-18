@@ -5,6 +5,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List
 
+import openai
 from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletionMessageParam
 
@@ -14,6 +15,16 @@ from agent.providers.base import (
     ProviderSession,
     ProviderTurn,
     StreamEvent,
+)
+from agent.providers.errors import (
+    ProviderAuthError,
+    ProviderContextLengthError,
+    ProviderContentFilterError,
+    ProviderError,
+    ProviderModelNotFoundError,
+    ProviderRateLimitError,
+    ProviderStreamError,
+    ProviderTimeoutError,
 )
 from agent.providers.pricing import MODEL_PRICING
 from agent.providers.token_usage import TokenUsage
@@ -445,16 +456,115 @@ class OpenAIProviderSession(ProviderSession):
             request_payload=params,
         )
 
-        state = OpenAIResponsesParseState()
-        stream = await self._client.responses.create(**params)  # type: ignore
-        async for event in stream:  # type: ignore
-            await parse_event(event, state, on_event)
+        try:
+            state = OpenAIResponsesParseState()
+            stream = await self._client.responses.create(**params)  # type: ignore
+            async for event in stream:  # type: ignore
+                await parse_event(event, state, on_event)
 
-        if state.turn_usage is not None:
-            self._turn_input_logger.record_turn_usage(state.turn_usage)
-            self._total_usage.accumulate(state.turn_usage)
+            if state.turn_usage is not None:
+                self._turn_input_logger.record_turn_usage(state.turn_usage)
+                self._total_usage.accumulate(state.turn_usage)
 
-        return _build_provider_turn(state)
+            return _build_provider_turn(state)
+
+        except ProviderError:
+            raise
+        except openai.AuthenticationError as e:  # type: ignore[attr-defined]
+            raise ProviderAuthError(
+                "Incorrect OpenAI key. Please make sure your OpenAI API key is correct, "
+                "or create a new OpenAI API key on your OpenAI dashboard.",
+                provider="openai",
+                model=model_name,
+                http_status=e.status_code,
+                original_exception=e,
+            ) from e
+        except openai.PermissionDeniedError as e:  # type: ignore[attr-defined]
+            raise ProviderAuthError(
+                "OpenAI API key does not have permission to access this resource.",
+                provider="openai",
+                model=model_name,
+                http_status=e.status_code,
+                original_exception=e,
+            ) from e
+        except openai.NotFoundError as e:  # type: ignore[attr-defined]
+            raise ProviderModelNotFoundError(
+                e.message
+                + ". Please make sure you have followed the instructions correctly to obtain "
+                "an OpenAI key with GPT vision access: "
+                "https://github.com/abi/screenshot-to-code/blob/main/Troubleshooting.md",
+                provider="openai",
+                model=model_name,
+                http_status=e.status_code,
+                original_exception=e,
+            ) from e
+        except openai.RateLimitError as e:  # type: ignore[attr-defined]
+            raise ProviderRateLimitError(
+                "OpenAI error - 'You exceeded your current quota, please check your plan and billing details.'",
+                provider="openai",
+                model=model_name,
+                http_status=e.status_code,
+                original_exception=e,
+                is_retryable=True,
+            ) from e
+        except openai.BadRequestError as e:  # type: ignore[attr-defined]
+            code = getattr(e, "code", None) or ""
+            if "context_length_exceeded" in str(code) or "context_length_exceeded" in str(e.message):
+                raise ProviderContextLengthError(
+                    "The request exceeds the model's context length. Please reduce the input size.",
+                    provider="openai",
+                    model=model_name,
+                    http_status=e.status_code,
+                    original_exception=e,
+                ) from e
+            if "content_policy_violation" in str(code) or "content_filter" in str(e.message).lower():
+                raise ProviderContentFilterError(
+                    "The request was rejected by OpenAI's content filter.",
+                    provider="openai",
+                    model=model_name,
+                    http_status=e.status_code,
+                    original_exception=e,
+                ) from e
+            raise ProviderStreamError(
+                f"OpenAI bad request: {e.message}",
+                provider="openai",
+                model=model_name,
+                http_status=e.status_code,
+                original_exception=e,
+            ) from e
+        except openai.APITimeoutError as e:  # type: ignore[attr-defined]
+            raise ProviderTimeoutError(
+                "The request to OpenAI timed out. Please try again.",
+                provider="openai",
+                model=model_name,
+                original_exception=e,
+                is_retryable=True,
+            ) from e
+        except openai.InternalServerError as e:  # type: ignore[attr-defined]
+            raise ProviderStreamError(
+                "OpenAI service error. Please try again.",
+                provider="openai",
+                model=model_name,
+                http_status=e.status_code,
+                original_exception=e,
+                is_retryable=True,
+            ) from e
+        except openai.APIConnectionError as e:  # type: ignore[attr-defined]
+            raise ProviderStreamError(
+                "Failed to connect to OpenAI. Please check your network connection.",
+                provider="openai",
+                model=model_name,
+                original_exception=e,
+                is_retryable=True,
+            ) from e
+        except openai.APIStatusError as e:  # type: ignore[attr-defined]
+            raise ProviderStreamError(
+                f"OpenAI API error (HTTP {e.status_code}): {e.message}",
+                provider="openai",
+                model=model_name,
+                http_status=e.status_code,
+                original_exception=e,
+            ) from e
 
     def append_tool_results(
         self,

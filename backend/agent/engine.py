@@ -8,6 +8,7 @@ from codegen.utils import extract_html_content
 from llm import Llm
 
 from agent.providers.base import ExecutedToolCall, ProviderSession, StreamEvent
+from agent.providers.errors import ProviderStreamError
 from agent.providers.factory import create_provider_session
 from agent.state import AgentFileState, seed_file_state_from_messages
 from agent.tools import (
@@ -223,7 +224,7 @@ class AgentEngine:
 
             session.append_tool_results(turn, executed_tool_calls)
 
-        raise Exception("Agent exceeded max tool turns")
+        raise ProviderStreamError("Agent exceeded maximum tool turns")
 
     async def run(self, model: Llm, prompt_messages: List[ChatCompletionMessageParam]) -> str:
         seed_file_state_from_messages(self.file_state, prompt_messages)

@@ -4,7 +4,6 @@ from abc import ABC, abstractmethod
 import traceback
 from typing import Callable, Awaitable
 from fastapi import APIRouter, WebSocket
-import openai
 from websockets.exceptions import ConnectionClosedOK, ConnectionClosedError
 from config import (
     ANTHROPIC_API_KEY,
@@ -53,6 +52,12 @@ MessageType = Literal[
 from prompts.pipeline import build_prompt_messages
 from prompts.request_parsing import parse_prompt_content, parse_prompt_history
 from prompts.prompt_types import PromptHistoryMessage, Stack, UserTurnInput
+from agent.providers.errors import (
+    ProviderAuthError,
+    ProviderError,
+    ProviderModelNotFoundError,
+    ProviderRateLimitError,
+)
 from agent.runner import Agent
 from routes.model_choice_sets import (
     ALL_KEYS_MODELS_DEFAULT,
@@ -581,45 +586,43 @@ class AgenticGenerationStage:
                 None,
             )
             return completion
-        except openai.AuthenticationError as e:
-            print(f"[VARIANT {index + 1}] OpenAI Authentication failed", e)
-            error_message = (
-                "Incorrect OpenAI key. Please make sure your OpenAI API key is correct, "
-                "or create a new OpenAI API key on your OpenAI dashboard."
-                + (
-                    " Alternatively, you can purchase code generation credits directly on this website."
-                    if IS_PROD
-                    else ""
-                )
+        except ProviderAuthError as e:
+            print(f"[VARIANT {index + 1}] Auth error [{e.provider}]: {e.user_message}")
+            prod_suffix = (
+                " Alternatively, you can purchase code generation credits directly on this website."
+                if IS_PROD
+                else ""
             )
-            await self.send_message("variantError", error_message, index, None, None)
+            error_message = e.user_message + prod_suffix
+            error_data: Dict[str, Any] = {"error_category": e.error_category, "is_retryable": e.is_retryable}
+            await self.send_message("variantError", error_message, index, error_data, None)
             return ""
-        except openai.NotFoundError as e:
-            print(f"[VARIANT {index + 1}] OpenAI Model not found", e)
-            error_message = (
-                e.message
-                + ". Please make sure you have followed the instructions correctly to obtain "
-                "an OpenAI key with GPT vision access: "
-                "https://github.com/abi/screenshot-to-code/blob/main/Troubleshooting.md"
-                + (
-                    " Alternatively, you can purchase code generation credits directly on this website."
-                    if IS_PROD
-                    else ""
-                )
+        except ProviderModelNotFoundError as e:
+            print(f"[VARIANT {index + 1}] Model not found [{e.provider}]: {e.user_message}")
+            prod_suffix = (
+                " Alternatively, you can purchase code generation credits directly on this website."
+                if IS_PROD
+                else ""
             )
-            await self.send_message("variantError", error_message, index, None, None)
+            error_message = e.user_message + prod_suffix
+            error_data = {"error_category": e.error_category, "is_retryable": e.is_retryable}
+            await self.send_message("variantError", error_message, index, error_data, None)
             return ""
-        except openai.RateLimitError as e:
-            print(f"[VARIANT {index + 1}] OpenAI Rate limit exceeded", e)
-            error_message = (
-                "OpenAI error - 'You exceeded your current quota, please check your plan and billing details.'"
-                + (
-                    " Alternatively, you can purchase code generation credits directly on this website."
-                    if IS_PROD
-                    else ""
-                )
+        except ProviderRateLimitError as e:
+            print(f"[VARIANT {index + 1}] Rate limit [{e.provider}]: {e.user_message}")
+            prod_suffix = (
+                " Alternatively, you can purchase code generation credits directly on this website."
+                if IS_PROD
+                else ""
             )
-            await self.send_message("variantError", error_message, index, None, None)
+            error_message = e.user_message + prod_suffix
+            error_data = {"error_category": e.error_category, "is_retryable": e.is_retryable}
+            await self.send_message("variantError", error_message, index, error_data, None)
+            return ""
+        except ProviderError as e:
+            print(f"[VARIANT {index + 1}] Provider error [{e.provider}]: {e.user_message}")
+            error_data = {"error_category": e.error_category, "is_retryable": e.is_retryable}
+            await self.send_message("variantError", e.user_message, index, error_data, None)
             return ""
         except Exception as e:
             print(f"Error in variant {index + 1}: {e}")

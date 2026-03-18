@@ -5,7 +5,10 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, cast
 
+import asyncio
+
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types
 from openai.types.chat import ChatCompletionMessageParam
 
@@ -15,6 +18,16 @@ from agent.providers.base import (
     ProviderSession,
     ProviderTurn,
     StreamEvent,
+)
+from agent.providers.errors import (
+    ProviderAuthError,
+    ProviderContextLengthError,
+    ProviderContentFilterError,
+    ProviderError,
+    ProviderModelNotFoundError,
+    ProviderRateLimitError,
+    ProviderStreamError,
+    ProviderTimeoutError,
 )
 from agent.providers.pricing import MODEL_PRICING
 from agent.providers.token_usage import TokenUsage
@@ -275,7 +288,92 @@ class GeminiProviderSession(ProviderSession):
             _convert_message_to_gemini_content(msg) for msg in prompt_messages[1:]
         ]
 
+    def _map_gemini_client_error(
+        self,
+        e: "genai_errors.ClientError",  # type: ignore[name-defined]
+        model_name: str,
+    ) -> ProviderError:
+        code = getattr(e, "code", 0) or 0
+        status = str(getattr(e, "status", "") or "").upper()
+        message = str(getattr(e, "message", "") or "").lower()
+
+        if code == 401 or "UNAUTHENTICATED" in status:
+            return ProviderAuthError(
+                "Invalid Gemini API key. Please check your Gemini API key.",
+                provider="gemini",
+                model=model_name,
+                http_status=code,
+                original_exception=e,
+            )
+        if code == 403 or "PERMISSION_DENIED" in status:
+            return ProviderAuthError(
+                "Gemini API key does not have permission to access this resource.",
+                provider="gemini",
+                model=model_name,
+                http_status=code,
+                original_exception=e,
+            )
+        if code == 404 or "NOT_FOUND" in status:
+            return ProviderModelNotFoundError(
+                f"Gemini model not found: {model_name}.",
+                provider="gemini",
+                model=model_name,
+                http_status=code,
+                original_exception=e,
+            )
+        if code == 429 or "RESOURCE_EXHAUSTED" in status:
+            return ProviderRateLimitError(
+                "Gemini rate limit or quota exceeded. Please wait before retrying.",
+                provider="gemini",
+                model=model_name,
+                http_status=code,
+                original_exception=e,
+                is_retryable=True,
+            )
+        if code == 413:
+            return ProviderContextLengthError(
+                "The request is too large for the Gemini API. Please reduce the input size.",
+                provider="gemini",
+                model=model_name,
+                http_status=code,
+                original_exception=e,
+            )
+        if code == 400:
+            if "RESOURCE_EXHAUSTED" in status or "quota" in message:
+                return ProviderRateLimitError(
+                    "Gemini quota exceeded. Please wait before retrying.",
+                    provider="gemini",
+                    model=model_name,
+                    http_status=code,
+                    original_exception=e,
+                    is_retryable=True,
+                )
+            if "safety" in message or "harm" in message or "blocked" in message or "filter" in message:
+                return ProviderContentFilterError(
+                    "The request was rejected by Gemini's content filter.",
+                    provider="gemini",
+                    model=model_name,
+                    http_status=code,
+                    original_exception=e,
+                )
+            if "context" in message or "length" in message or "tokens" in message or "INVALID_ARGUMENT" in status:
+                return ProviderContextLengthError(
+                    "The request exceeds the model's context length. Please reduce the input size.",
+                    provider="gemini",
+                    model=model_name,
+                    http_status=code,
+                    original_exception=e,
+                )
+        return ProviderStreamError(
+            f"Gemini API error (HTTP {code}): {getattr(e, 'message', str(e))}",
+            provider="gemini",
+            model=model_name,
+            http_status=code,
+            original_exception=e,
+        )
+
     async def stream_turn(self, on_event: EventSink) -> ProviderTurn:
+        model_name = _get_gemini_api_model_name(self._model)
         thinking_level = _get_thinking_level_for_model(self._model)
         config = types.GenerateContentConfig(
             temperature=1.0,
@@ -288,34 +386,65 @@ class GeminiProviderSession(ProviderSession):
             tools=self._tools,
         )
 
-        stream = await self._client.aio.models.generate_content_stream(
-            model=_get_gemini_api_model_name(self._model),
-            contents=cast(Any, self._contents),
-            config=config,
-        )
+        try:
+            stream = await self._client.aio.models.generate_content_stream(
+                model=model_name,
+                contents=cast(Any, self._contents),
+                config=config,
+            )
 
-        state = GeminiParseState()
-        turn_usage: TokenUsage | None = None
-        async for chunk in stream:
-            await _parse_chunk(chunk, state, on_event)
-            chunk_usage = _extract_usage(chunk)
-            if chunk_usage is not None:
-                turn_usage = chunk_usage
+            state = GeminiParseState()
+            turn_usage: TokenUsage | None = None
+            async for chunk in stream:
+                await _parse_chunk(chunk, state, on_event)
+                chunk_usage = _extract_usage(chunk)
+                if chunk_usage is not None:
+                    turn_usage = chunk_usage
 
-        if turn_usage is not None:
-            self._total_usage.accumulate(turn_usage)
+            if turn_usage is not None:
+                self._total_usage.accumulate(turn_usage)
 
-        assistant_turn = (
-            types.Content(role=state.model_role, parts=state.model_parts)
-            if state.model_parts
-            else None
-        )
+            assistant_turn = (
+                types.Content(role=state.model_role, parts=state.model_parts)
+                if state.model_parts
+                else None
+            )
 
-        return ProviderTurn(
-            assistant_text=state.assistant_text,
-            tool_calls=state.tool_calls,
-            assistant_turn=assistant_turn,
-        )
+            return ProviderTurn(
+                assistant_text=state.assistant_text,
+                tool_calls=state.tool_calls,
+                assistant_turn=assistant_turn,
+            )
+
+        except ProviderError:
+            raise
+        except asyncio.TimeoutError as e:
+            raise ProviderTimeoutError(
+                "The request to Gemini timed out. Please try again.",
+                provider="gemini",
+                model=model_name,
+                original_exception=e,
+                is_retryable=True,
+            ) from e
+        except genai_errors.ClientError as e:  # type: ignore[attr-defined]
+            raise self._map_gemini_client_error(e, model_name) from e
+        except genai_errors.ServerError as e:  # type: ignore[attr-defined]
+            raise ProviderStreamError(
+                "Gemini service error. Please try again.",
+                provider="gemini",
+                model=model_name,
+                http_status=getattr(e, "code", None),
+                original_exception=e,
+                is_retryable=True,
+            ) from e
+        except genai_errors.APIError as e:  # type: ignore[attr-defined]
+            raise ProviderStreamError(
+                f"Gemini API error: {getattr(e, 'message', str(e))}",
+                provider="gemini",
+                model=model_name,
+                http_status=getattr(e, "code", None),
+                original_exception=e,
+            ) from e
 
     def append_tool_results(
         self,
